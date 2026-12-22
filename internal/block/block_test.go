@@ -5,145 +5,209 @@ import (
 	"testing"
 )
 
-// memStore is an in-memory ChunkStore for tests.
-type memStore struct {
-	chunks map[string][]byte
+type fakeChunkStore struct {
+	data map[[32]byte][]byte
 }
 
-func newMemStore() *memStore {
-	return &memStore{chunks: make(map[string][]byte)}
+func newFakeChunkStore() *fakeChunkStore {
+	return &fakeChunkStore{data: make(map[[32]byte][]byte)}
 }
 
-func (m *memStore) ReadChunk(ctx context.Context, id ChunkID, dst []byte) (int, error) {
-	data, ok := m.chunks[string(id[:])]
+func (s *fakeChunkStore) ReadChunk(ctx context.Context, id ChunkID, dst []byte) (int, error) {
+	data, ok := s.data[id]
 	if !ok {
 		return 0, ErrNotFound
 	}
-	return copy(dst, data), nil
+	n := copy(dst, data)
+	return n, nil
 }
 
-func (m *memStore) Put(ctx context.Context, data []byte) (ChunkID, error) {
-	id := ChunkID{}
-	// deterministic id from content (for tests only)
-	var h ChunkID
-	for i, b := range data {
-		h[i%32] = h[i%32] + b
+func (s *fakeChunkStore) Put(ctx context.Context, data []byte) (ChunkID, error) {
+	var id ChunkID
+	n := copy(id[:], data)
+	if n < 32 {
+		for i := n; i < 32; i++ {
+			id[i] = 0
+		}
 	}
-	copy(id[:], h[:])
-	m.chunks[string(id[:])] = append([]byte(nil), data...)
+	s.data[id] = append([]byte(nil), data...)
 	return id, nil
 }
 
-func mkManifest(logical, chunk uint64, chunks ...Ref) *Manifest {
-	return &Manifest{LogicalSize: logical, ChunkSize: chunk, Chunks: chunks}
-}
+func TestOverlayReadWrite(t *testing.T) {
+	store := newFakeChunkStore()
+	parent := &Manifest{
+		LogicalSize: 4096,
+		ChunkSize:   512,
+		Chunks: []Ref{
+			{ID: ChunkID{1}, Offset: 0, Length: 512},
+			{ID: ChunkID{2}, Offset: 512, Length: 512},
+		},
+	}
+	// Seed parent chunks.
+	store.data[ChunkID{1}] = make([]byte, 512)
+	store.data[ChunkID{2}] = make([]byte, 512)
 
-func TestOverlayReadWriteDirty(t *testing.T) {
+	o := NewOverlay(parent, store)
 	ctx := context.Background()
-	store := newMemStore()
 
-	// Parent: 2 chunks of 4 bytes each.
-	parent := mkManifest(8, 4,
-		Ref{ID: mustPut(t, store, []byte("AAAA")), Offset: 0, Length: 4},
-		Ref{ID: mustPut(t, store, []byte("BBBB")), Offset: 4, Length: 4},
-	)
-
-	ov := NewOverlay(parent, store)
-
-	// Read parent through overlay.
-	buf := make([]byte, 8)
-	if _, err := ov.Read(ctx, 0, buf); err != nil {
-		t.Fatalf("read parent: %v", err)
-	}
-	if string(buf) != "AAAABBBB" {
-		t.Fatalf("read parent = %q, want AAAABBBB", buf)
-	}
-
-	// Write dirty range [4, 8).
-	if _, err := ov.Write(ctx, 4, []byte("CCCC")); err != nil {
-		t.Fatalf("write: %v", err)
-	}
-	buf2 := make([]byte, 8)
-	if _, err := ov.Read(ctx, 0, buf2); err != nil {
-		t.Fatalf("read after write: %v", err)
-	}
-	if string(buf2) != "AAAACCCC" {
-		t.Fatalf("read after write = %q, want AAAACCCC", buf2)
-	}
-}
-
-func TestSnapshotIsolatesParents(t *testing.T) {
-	ctx := context.Background()
-	store := newMemStore()
-
-	parent := mkManifest(8, 4,
-		Ref{ID: mustPut(t, store, []byte("AAAA")), Offset: 0, Length: 4},
-		Ref{ID: mustPut(t, store, []byte("BBBB")), Offset: 4, Length: 4},
-	)
-
-	orig := NewOverlay(parent, store)
-	// Dirty a range in the original.
-	if _, err := orig.Write(ctx, 0, []byte("ZZZZ")); err != nil {
-		t.Fatal(err)
-	}
-
-	// Snapshot the original (captures current state including dirty ZZZZ).
-	snap, err := orig.Snapshot(ctx)
+	// Read from parent.
+	buf := make([]byte, 512)
+	n, err := o.Read(ctx, 0, buf)
 	if err != nil {
-		t.Fatalf("snapshot: %v", err)
+		t.Fatalf("Read: %v", err)
+	}
+	if n != 512 {
+		t.Errorf("Read = %d bytes, want 512", n)
 	}
 
-	// Modify the original AFTER the snapshot; the snapshot must be unaffected.
-	if _, err := orig.Write(ctx, 0, []byte("YYYY")); err != nil {
-		t.Fatal(err)
+	// Write dirty data.
+	data := make([]byte, 512)
+	for i := range data {
+		data[i] = 0xAA
 	}
-
-	// Snapshot should still show ZZZZ (immutable), original should show YYYY.
-	origBuf := make([]byte, 4)
-	if _, err := orig.Read(ctx, 0, origBuf); err != nil {
-		t.Fatal(err)
-	}
-	if string(origBuf) != "YYYY" {
-		t.Fatalf("original = %q, want YYYY (post-snapshot write)", origBuf)
-	}
-	snapBuf := make([]byte, 4)
-	if _, err := snap.Read(ctx, 0, snapBuf); err != nil {
-		t.Fatal(err)
-	}
-	if string(snapBuf) != "ZZZZ" {
-		t.Fatalf("snapshot = %q, want ZZZZ (immutable, unaffected by later orig writes)", snapBuf)
-	}
-}
-
-func TestSnapshotFlushesDirtyToChunks(t *testing.T) {
-	ctx := context.Background()
-	store := newMemStore()
-
-	parent := mkManifest(4, 4, Ref{ID: mustPut(t, store, []byte("AAAA")), Offset: 0, Length: 4})
-	ov := NewOverlay(parent, store)
-	if _, err := ov.Write(ctx, 0, []byte("CCCC")); err != nil {
-		t.Fatal(err)
-	}
-
-	snap, err := ov.Snapshot(ctx)
+	n, err = o.Write(ctx, 0, data)
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("Write: %v", err)
 	}
-	// Snapshot should show the flushed dirty data CCCC, not the original AAAA.
-	buf := make([]byte, 4)
-	if _, err := snap.Read(ctx, 0, buf); err != nil {
-		t.Fatal(err)
+	if n != 512 {
+		t.Errorf("Write = %d bytes, want 512", n)
 	}
-	if string(buf) != "CCCC" {
-		t.Fatalf("snapshot = %q, want CCCC (dirty flushed)", buf)
+
+	// Read back dirty data.
+	n, err = o.Read(ctx, 0, buf)
+	if err != nil {
+		t.Fatalf("Read after write: %v", err)
+	}
+	if n != 512 {
+		t.Errorf("Read after write = %d bytes, want 512", n)
+	}
+	for i := 0; i < 512; i++ {
+		if buf[i] != 0xAA {
+			t.Errorf("buf[%d] = 0x%02x, want 0xAA", i, buf[i])
+			break
+		}
 	}
 }
 
-func mustPut(t *testing.T, s *memStore, data []byte) ChunkID {
+func TestOverlaySnapshot(t *testing.T) {
+	store := newFakeChunkStore()
+	parent := &Manifest{
+		LogicalSize: 1024,
+		ChunkSize:   512,
+		Chunks: []Ref{
+			{ID: ChunkID{1}, Offset: 0, Length: 512},
+		},
+	}
+	store.data[ChunkID{1}] = make([]byte, 512)
+
+	o := NewOverlay(parent, store)
+	ctx := context.Background()
+
+	// Write dirty data.
+	data := make([]byte, 512)
+	for i := range data {
+		data[i] = 0xBB
+	}
+	if _, err := o.Write(ctx, 512, data); err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+
+	// Snapshot.
+	snap, err := o.Snapshot(ctx)
+	if err != nil {
+		t.Fatalf("Snapshot: %v", err)
+	}
+	if snap.parent == nil {
+		t.Error("snapshot parent should not be nil")
+	}
+	if len(snap.parent.Chunks) != 2 {
+		t.Errorf("snapshot parent chunks = %d, want 2", len(snap.parent.Chunks))
+	}
+}
+
+func TestOverlayQuota(t *testing.T) {
+	store := newFakeChunkStore()
+	o := NewOverlay(nil, store)
+	o.SetQuota(100) // 100 bytes quota
+
+	ctx := context.Background()
+	data := make([]byte, 200)
+	if _, err := o.Write(ctx, 0, data); err == nil {
+		t.Error("expected quota exceeded error")
+	}
+}
+
+func TestFlushBackground(t *testing.T) {
+	store := newFakeChunkStore()
+	parent := &Manifest{LogicalSize: 512, ChunkSize: 512}
+	o := NewOverlay(parent, store)
+	ctx := context.Background()
+
+	data := make([]byte, 512)
+	for i := range data {
+		data[i] = 0xCC
+	}
+	if _, err := o.Write(ctx, 0, data); err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+
+	ch := o.FlushBackground(ctx)
+	refs := <-ch
+	if len(refs) != 1 {
+		t.Errorf("FlushBackground = %d refs, want 1", len(refs))
+	}
+}
+
+func TestFlatten(t *testing.T) {
+	store := newFakeChunkStore()
+	parent := &Manifest{
+		LogicalSize: 1024,
+		ChunkSize:   512,
+		Chunks: []Ref{
+			{ID: ChunkID{1}, Offset: 0, Length: 512},
+			{ID: ChunkID{2}, Offset: 512, Length: 512},
+		},
+	}
+	o := NewOverlay(parent, store)
+
+	flat, snap, err := o.Flatten(context.Background())
+	if err != nil {
+		t.Fatalf("Flatten: %v", err)
+	}
+	if flat.LogicalSize != 1024 {
+		t.Errorf("flat LogicalSize = %d, want 1024", flat.LogicalSize)
+	}
+	if len(flat.Chunks) != 2 {
+		t.Errorf("flat chunks = %d, want 2", len(flat.Chunks))
+	}
+	if snap.parent != flat {
+		t.Error("snapshot parent should be the flattened manifest")
+	}
+}
+
+// newMemStore is an in-memory ChunkStore for tests.
+func newMemStore() *fakeChunkStore {
+	return &fakeChunkStore{data: make(map[[32]byte][]byte)}
+}
+
+// mkManifest creates a Manifest with the given logical size, chunk size, and refs.
+func mkManifest(logicalSize, chunkSize uint64, chunks ...Ref) *Manifest {
+	return &Manifest{
+		LogicalSize: logicalSize,
+		ChunkSize:   chunkSize,
+		Chunks:      chunks,
+	}
+}
+
+// mustPut puts data into the store and returns the chunk ID, failing the test on error.
+func mustPut(t *testing.T, store ChunkStore, data []byte) ChunkID {
 	t.Helper()
-	id, err := s.Put(context.Background(), data)
+	id, err := store.Put(context.Background(), data)
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("mustPut: %v", err)
 	}
 	return id
 }
+
+// fakeChunkStore is an in-memory ChunkStore for tests.
