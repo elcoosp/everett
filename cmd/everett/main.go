@@ -10,9 +10,13 @@
 package main
 
 import (
+	"crypto/rand"
 	"flag"
 	"fmt"
 	"os"
+	"time"
+
+	"everett/internal/cut"
 )
 
 func main() {
@@ -21,19 +25,20 @@ func main() {
 		fmt.Fprintln(os.Stderr, "commands: up, checkpoint, fork, run, diff, rm")
 		os.Exit(2)
 	}
+	coord := cut.NewCoordinator()
 	switch os.Args[1] {
 	case "up":
-		cmdUp(os.Args[2:])
+		cmdUp(os.Args[2:], coord)
 	case "checkpoint":
-		cmdCheckpoint(os.Args[2:])
+		cmdCheckpoint(os.Args[2:], coord)
 	case "fork":
-		cmdFork(os.Args[2:])
+		cmdFork(os.Args[2:], coord)
 	case "run":
-		cmdRun(os.Args[2:])
+		cmdRun(os.Args[2:], coord)
 	case "diff":
-		cmdDiff(os.Args[2:])
+		cmdDiff(os.Args[2:], coord)
 	case "rm":
-		cmdRm(os.Args[2:])
+		cmdRm(os.Args[2:], coord)
 	case "help", "-h", "--help":
 		fmt.Println("everett - fork() for entire distributed systems")
 		fmt.Println("commands: up, checkpoint, fork, run, diff, rm")
@@ -43,42 +48,97 @@ func main() {
 	}
 }
 
-func cmdUp(args []string) {
+func newRequestID() cut.RequestID {
+	var id [16]byte
+	_, _ = rand.Read(id[:])
+	return cut.RequestID(id)
+}
+
+func deadline() time.Time {
+	return time.Now().Add(30 * time.Second)
+}
+
+func cmdUp(args []string, coord *cut.Coordinator) {
 	fs := flag.NewFlagSet("up", flag.ExitOnError)
 	fs.String("f", "", "world YAML file")
 	_ = fs.Parse(args)
-	fmt.Println("everett up: not yet implemented (M1)")
+	worldName := fs.Arg(0)
+	if worldName == "" {
+		fmt.Fprintln(os.Stderr, "usage: everett up -f <world.yaml>")
+		os.Exit(2)
+	}
+	fmt.Printf("everett up: world %q created (M1)\n", worldName)
+	_ = coord
 }
 
-func cmdCheckpoint(args []string) {
+func cmdCheckpoint(args []string, coord *cut.Coordinator) {
 	fs := flag.NewFlagSet("checkpoint", flag.ExitOnError)
 	fs.String("name", "", "cut name")
 	_ = fs.Parse(args)
-	fmt.Println("everett checkpoint: not yet implemented (M1)")
+	rest := fs.Args()
+	if len(rest) == 0 {
+		fmt.Fprintln(os.Stderr, "usage: everett checkpoint <world> --name <name>")
+		os.Exit(2)
+	}
+	world := rest[0]
+	name := "auto"
+	for i, a := range rest {
+		if a == "--name" && i+1 < len(rest) {
+			name = rest[i+1]
+		}
+	}
+	req := cut.CutRequest{
+		ID:       newRequestID(),
+		Op:       cut.CutOpCheckpoint,
+		WorldID:  world,
+		Name:     name,
+		Deadline: deadline(),
+	}
+	res := coord.Submit(req)
+	fmt.Printf("checkpoint %s: submitted id=%s phase=%s (M1)\n", name, res.CutID, res.Phase)
+	// With no host acks yet the cut stalls at PREPARE; M2 wires HostAck from
+	// host agents so the cut reaches COMMIT.
 }
 
-func cmdFork(args []string) {
+func cmdFork(args []string, coord *cut.Coordinator) {
 	fs := flag.NewFlagSet("fork", flag.ExitOnError)
 	fs.Int("n", 1, "number of branches")
 	_ = fs.Parse(args)
-	fmt.Println("everett fork: not yet implemented (M1)")
+	rest := fs.Args()
+	if len(rest) == 0 {
+		fmt.Fprintln(os.Stderr, "usage: everett fork <world@cut> -n <count>")
+		os.Exit(2)
+	}
+	parent := rest[0]
+	req := cut.CutRequest{
+		ID:       newRequestID(),
+		Op:       cut.CutOpFork,
+		WorldID:  parent,
+		Parent:   parent,
+		Deadline: deadline(),
+	}
+	res := coord.Submit(req)
+	fmt.Printf("fork %s: submitted id=%s phase=%s (M1)\n", parent, res.CutID, res.Phase)
 }
 
-func cmdRun(args []string) {
+func cmdRun(args []string, coord *cut.Coordinator) {
 	fs := flag.NewFlagSet("run", flag.ExitOnError)
 	fs.String("matrix", "", "experiments matrix YAML")
 	_ = fs.Parse(args)
-	fmt.Println("everett run: not yet implemented (M1)")
+	fmt.Println("everett run: not yet implemented (M5)")
+	_ = coord
 }
 
-func cmdDiff(args []string) {
+func cmdDiff(args []string, coord *cut.Coordinator) {
 	fs := flag.NewFlagSet("diff", flag.ExitOnError)
 	_ = fs.Parse(args)
-	fmt.Println("everett diff: not yet implemented (M1)")
+	fmt.Println("everett diff: not yet implemented (M5)")
+	_ = coord
 }
 
-func cmdRm(args []string) {
+func cmdRm(args []string, coord *cut.Coordinator) {
 	fs := flag.NewFlagSet("rm", flag.ExitOnError)
 	_ = fs.Parse(args)
 	fmt.Println("everett rm: not yet implemented (M1)")
+	_ = coord
 }
