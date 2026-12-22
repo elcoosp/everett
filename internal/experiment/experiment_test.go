@@ -4,93 +4,139 @@ import (
 	"testing"
 )
 
-func TestMatrixExpandCartesianProduct(t *testing.T) {
+func TestMatrixExpand(t *testing.T) {
 	m := Matrix{
 		Base: "shop@pre-migration",
 		Axes: map[string][]string{
-			"migration": {"expand_contract", "rename_in_place"},
-			"fault":     {"none", "partition_db"},
+			"strategy": {"rolling", "blue-green"},
+			"fault":    {"none", "delay"},
 		},
+		Steps: []Step{
+			{Exec: &ExecStep{VM: "vm1", Cmd: "echo hi"}},
+		},
+		Oracles: []Oracle{},
 	}
 	r := NewRunner(m)
 	combos := r.expand()
 	if len(combos) != 4 {
-		t.Fatalf("expected 4 combos, got %d", len(combos))
+		t.Errorf("expand = %d combos, want 4", len(combos))
 	}
 }
 
-func TestRunnerRunPassesAllOracles(t *testing.T) {
+func TestRunnerRunStubs(t *testing.T) {
 	m := Matrix{
 		Base: "shop@pre-migration",
 		Axes: map[string][]string{
-			"migration": {"expand_contract"},
+			"x": {"a", "b"},
 		},
 		Steps: []Step{
-			{Exec: &ExecStep{VM: "db", Cmd: "kubectl apply -f v2/"}},
+			{Exec: &ExecStep{VM: "vm1", Cmd: "echo hi"}},
 		},
 		Oracles: []Oracle{
-			{Exec: &ExecOracle{VM: "db", Cmd: "check-ledger.sh"}},
-			{HTTP: &HTTPOracle{URL: "http://shop/health", Expect: 200}},
-			{Log: &LogOracle{Deny: "panic:|data corruption"}},
+			{Exec: &ExecOracle{VM: "vm1", Cmd: "echo hi"}},
+			{HTTP: &HTTPOracle{URL: "http://example.com", Expect: 200}},
+			{Log: &LogOracle{Deny: "ERROR"}},
 		},
 	}
 	r := NewRunner(m)
 	results, err := r.Run()
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("Run: %v", err)
 	}
-	if len(results) != 1 {
-		t.Fatalf("expected 1 result, got %d", len(results))
+	if len(results) != 2 {
+		t.Errorf("results = %d, want 2", len(results))
 	}
-	if results[0].Verdict != VerdictPass {
-		t.Fatalf("expected pass, got %v", results[0].Verdict)
+	for _, res := range results {
+		if res.Verdict != VerdictPass {
+			t.Errorf("Verdict = %v, want pass", res.Verdict)
+		}
 	}
 }
 
-func TestRunnerRunFailsLogOracle(t *testing.T) {
-	m := Matrix{
-		Base: "shop@pre-migration",
-		Axes: map[string][]string{
-			"migration": {"expand_contract"},
-		},
-		Steps: []Step{},
-		Oracles: []Oracle{
-			{Log: &LogOracle{Deny: "panic:"}},
-		},
-	}
-	r := NewRunner(m)
-	results, err := r.Run()
+func TestEvalLogOracle(t *testing.T) {
+	violated, err := EvalLogOracle("ERROR", []string{"info line", "ERROR: something bad"})
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("EvalLogOracle: %v", err)
 	}
-	if results[0].Verdict != VerdictPass {
-		t.Fatalf("expected pass (no logs scanned), got %v", results[0].Verdict)
+	if !violated {
+		t.Error("expected violation for ERROR pattern")
 	}
-}
 
-func TestEvalLogOracleMatch(t *testing.T) {
-	violation, err := EvalLogOracle("panic:", []string{"all good", "panic: out of memory"})
+	violated, err = EvalLogOracle("ERROR", []string{"info line", "debug line"})
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("EvalLogOracle: %v", err)
 	}
-	if !violation {
-		t.Fatal("expected violation for panic:")
+	if violated {
+		t.Error("expected no violation for clean logs")
 	}
-}
 
-func TestEvalLogOracleNoMatch(t *testing.T) {
-	violation, err := EvalLogOracle("panic:", []string{"all good", "nothing wrong"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if violation {
-		t.Fatal("expected no violation")
-	}
-}
-
-func TestEvalLogOracleBadRegex(t *testing.T) {
-	_, err := EvalLogOracle("[invalid", []string{"x"})
+	_, err = EvalLogOracle("[invalid", []string{"line"})
 	if err == nil {
-		t.Fatal("expected error for bad regex")
+		t.Error("expected error for invalid regex")
+	}
+}
+
+func TestDiffCompute(t *testing.T) {
+	d := &Diff{BranchA: "a", BranchB: "b"}
+	resA := &BranchResult{
+		Branch: "a",
+		Logs:   []string{"log1", "log2"},
+		Timeline: []Event{
+			{Action: "exec", Detail: "cmd1"},
+		},
+	}
+	resB := &BranchResult{
+		Branch: "b",
+		Logs:   []string{"log1", "log3"},
+		Timeline: []Event{
+			{Action: "exec", Detail: "cmd2"},
+		},
+	}
+	d.Compute(resA, resB)
+	if len(d.DiskDiff) != 1 || d.DiskDiff[0] != "log3" {
+		t.Errorf("DiskDiff = %v, want [log3]", d.DiskDiff)
+	}
+	if len(d.TimelineDiff) != 1 || d.TimelineDiff[0] != "exec:cmd2" {
+		t.Errorf("TimelineDiff = %v, want [exec:cmd2]", d.TimelineDiff)
+	}
+}
+
+func TestBisectFind(t *testing.T) {
+	b := &Bisect{Bad: 5}
+	firstBad := b.Find(func(i int) bool { return i >= 5 })
+	if firstBad != 5 {
+		t.Errorf("Find = %d, want 5", firstBad)
+	}
+
+	b2 := &Bisect{Bad: 0}
+	firstBad = b2.Find(func(i int) bool { return i >= 0 })
+	if firstBad != 0 {
+		t.Errorf("Find = %d, want 0", firstBad)
+	}
+}
+
+func TestVerdictConstants(t *testing.T) {
+	if VerdictPass != "pass" || VerdictFail != "fail" || VerdictError != "error" {
+		t.Error("Verdict constants incorrect")
+	}
+}
+
+func TestCompileLogOracleDeny(t *testing.T) {
+	m := Matrix{
+		Base: "shop@x",
+		Oracles: []Oracle{
+			{Log: &LogOracle{Deny: "\\"}},
+		},
+	}
+	r := NewRunner(m)
+	results, err := r.Run()
+	if err != nil {
+		t.Fatalf("Run should not return error; it captures oracle errors in results: %v", err)
+	}
+	if len(results) == 0 {
+		t.Fatal("expected at least one result")
+	}
+	if results[0].Verdict != VerdictError {
+		t.Errorf("expected VerdictError, got %v", results[0].Verdict)
 	}
 }
