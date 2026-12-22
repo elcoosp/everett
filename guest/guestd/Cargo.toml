@@ -1,0 +1,19 @@
+[package]
+name = "guestd"
+version = "0.1.0"
+edition = "2021"
+description = "Everett guest agent: exec, health, reseed, clock over vsock (M1)"
+
+[[bin]]
+name = "guestd"
+path = "src/main.rs"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+anyhow = "1"
+libc = "0.2"
+
+[[bin]]
+name = "guestd-client"
+path = "src/bin/client.rs"
