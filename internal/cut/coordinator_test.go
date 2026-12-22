@@ -122,3 +122,63 @@ func TestCoordinatorList(t *testing.T) {
 		t.Fatalf("expected 2 cuts for shop, got %d", len(cuts))
 	}
 }
+
+func TestCoordinatorRejectsStaleHostAck(t *testing.T) {
+	coord := NewCoordinator()
+
+	var id RequestID
+	id[0] = 0xCC
+
+	res := coord.Submit(CutRequest{
+		ID:      id,
+		Op:      CutOpCheckpoint,
+		WorldID: "shop",
+	})
+	// Coordinator at PREPARE waiting for acks. A PAUSE ack from a host that
+	// never acked PREPARE is stale and must be rejected.
+	inst, ok := coord.cuts[res.CutID]
+	if !ok {
+		t.Fatal("cut not registered")
+	}
+	inst.hosts = []string{"host-a"}
+	coord.HostAck(res.CutID, "host-a", PhasePause)
+	phase, _, _ := coord.Status(res.CutID)
+	if phase != PhasePrepare {
+		t.Fatalf("stale PAUSE ack should be rejected, stayed at %v", phase)
+	}
+	// A valid PREPARE ack advances.
+	coord.HostAck(res.CutID, "host-a", PhasePrepare)
+	phase, _, _ = coord.Status(res.CutID)
+	if phase != PhasePause {
+		t.Fatalf("expected PhasePause after valid PREPARE ack, got %v", phase)
+	}
+}
+
+func TestCoordinatorAbortLeavesNoPartialCut(t *testing.T) {
+	coord := NewCoordinator()
+
+	var id RequestID
+	id[0] = 0xDD
+
+	// Past deadline -> abort before any capture.
+	res := coord.Submit(CutRequest{
+		ID:       id,
+		Op:       CutOpCheckpoint,
+		WorldID:  "shop",
+		Deadline: time.Now().Add(-time.Second),
+	})
+	if res.Phase != PhaseAbort {
+		t.Fatalf("expected PhaseAbort for past-deadline cut, got %v", res.Phase)
+	}
+	if res.CutID == "" {
+		t.Fatal("expected cut id retained on abort")
+	}
+	if res.Err == nil {
+		t.Fatal("expected abort error")
+	}
+	// No partial cut: status remains ABORT, no further advancement.
+	phase, _, ok := coord.Status(res.CutID)
+	if !ok || phase != PhaseAbort {
+		t.Fatalf("expected status ABORT, got phase=%v ok=%v", phase, ok)
+	}
+}
