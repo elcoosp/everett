@@ -53,15 +53,24 @@ type Fault struct {
 
 // Switch is a userspace virtual switch for one (branch, host).
 type Switch struct {
-	mu      sync.Mutex
-	world   WorldID
-	ports   map[string]chan Frame // port name -> frame channel
-	gated   map[string]bool       // port -> delivery gated (PAUSE)
-	fault   Fault
-	rng     *rand.Rand
-	tunnel  *Tunnel
-	dropCnt uint64
-	delCnt  uint64
+	mu     sync.Mutex
+	world  WorldID
+	ports  map[string]chan Frame // port name -> frame channel
+	gated  map[string]bool       // port -> delivery gated (PAUSE)
+	fault  Fault
+	rng    *rand.Rand
+	tunnel *Tunnel
+
+	// Delivery accounting is per destination: Sent == Delivered+Dropped+Gated.
+	sent      uint64
+	delivered uint64
+	dropped   uint64
+	gatedCnt  uint64
+
+	// paceMu/tokens/lastPace implement the Bandwidth rate limit (token bucket).
+	paceMu   sync.Mutex
+	tokens   float64
+	lastPace time.Time
 }
 
 // NewSwitch creates a switch for the given world on this host.
@@ -134,24 +143,37 @@ func (s *Switch) Deliver(src string, f Frame) error {
 	}
 	fault := s.fault
 	rng := s.rng
+	bw := fault.Bandwidth
 	type portCh struct {
 		name string
 		ch   chan Frame
 	}
 	ports := make([]portCh, 0, len(s.ports))
 	for name, ch := range s.ports {
-		if name != src && !s.gated[name] {
+		if name != src {
 			ports = append(ports, portCh{name: name, ch: ch})
 		}
 	}
-	s.delCnt++
 	s.mu.Unlock()
 
+	if bw > 0 {
+		s.pace(len(f.Payload), bw)
+	}
 	for _, pc := range ports {
+		s.mu.Lock()
+		s.sent++
+		gated := s.gated[pc.name]
+		s.mu.Unlock()
+		if gated {
+			s.mu.Lock()
+			s.gatedCnt++
+			s.mu.Unlock()
+			continue
+		}
 		// Fault: drop
 		if shouldDrop(fault, rng) {
 			s.mu.Lock()
-			s.dropCnt++
+			s.dropped++
 			s.mu.Unlock()
 			continue
 		}
@@ -161,11 +183,40 @@ func (s *Switch) Deliver(src string, f Frame) error {
 		}
 		select {
 		case pc.ch <- f:
+			s.mu.Lock()
+			s.delivered++
+			s.mu.Unlock()
 		default:
 			// port buffer full: drop (backpressure)
+			s.mu.Lock()
+			s.dropped++
+			s.mu.Unlock()
 		}
 	}
 	return nil
+}
+
+// pace throttles the source to bw bytes/sec using a token bucket. It sleeps
+// only when the bucket cannot cover n bytes, so elapsed time respects the rate.
+func (s *Switch) pace(n int, bw int64) {
+	s.paceMu.Lock()
+	defer s.paceMu.Unlock()
+	now := time.Now()
+	if s.lastPace.IsZero() {
+		s.lastPace = now
+		s.tokens = 0
+	}
+	s.tokens += now.Sub(s.lastPace).Seconds() * float64(bw)
+	s.lastPace = now
+	need := float64(n)
+	if s.tokens >= need {
+		s.tokens -= need
+		return
+	}
+	wait := time.Duration((need - s.tokens) / float64(bw) * float64(time.Second))
+	time.Sleep(wait)
+	s.tokens = 0
+	s.lastPace = time.Now()
 }
 
 // shouldDrop applies loss/partition/reorder fault hooks deterministically.
@@ -231,8 +282,15 @@ func (t *Tunnel) Register(world WorldID, ch chan Frame) {
 	t.worlds[world] = ch
 }
 
-// Stats returns switch statistics.
+// Stats returns switch statistics. Sent is the number of per-destination
+// delivery attempts; the invariant Sent == Delivered+Dropped+Gated always
+// holds (every attempted destination gets exactly one outcome).
 type Stats struct {
+	Sent      uint64
+	Delivered uint64
+	Dropped   uint64
+	Gated     uint64
+	// Backwards-compatible aliases.
 	DropCnt uint64
 	DelCnt  uint64
 }
@@ -241,7 +299,14 @@ type Stats struct {
 func (s *Switch) Stats() Stats {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return Stats{DropCnt: s.dropCnt, DelCnt: s.delCnt}
+	return Stats{
+		Sent:      s.sent,
+		Delivered: s.delivered,
+		Dropped:   s.dropped,
+		Gated:     s.gatedCnt,
+		DropCnt:   s.dropped,
+		DelCnt:    s.delivered,
+	}
 }
 
 // Netns represents a per-branch network namespace on this host.
