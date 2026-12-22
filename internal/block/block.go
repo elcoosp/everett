@@ -95,6 +95,9 @@ func (o *Overlay) readLocked(ctx context.Context, off uint64, p []byte) (int, er
 		// Dirty overlay data takes precedence.
 		if blkOff, data, ok := o.findDirty(offset); ok {
 			n := copy(p, data[offset-blkOff:])
+			if n == 0 {
+				return written, io.ErrUnexpectedEOF
+			}
 			p = p[n:]
 			offset += uint64(n)
 			written += n
@@ -113,6 +116,9 @@ func (o *Overlay) readLocked(ctx context.Context, off uint64, p []byte) (int, er
 			return written, err
 		}
 		n := copy(p, data[offset-ref.Offset:])
+		if n == 0 {
+			return written, io.ErrUnexpectedEOF
+		}
 		p = p[n:]
 		offset += uint64(n)
 		written += n
@@ -120,15 +126,16 @@ func (o *Overlay) readLocked(ctx context.Context, off uint64, p []byte) (int, er
 	return written, nil
 }
 
-// findDirty returns the dirty block covering offset.
+// findDirty returns the dirty block strictly covering off (off < blockEnd).
 func (o *Overlay) findDirty(off uint64) (uint64, []byte, bool) {
 	// Dirty blocks are keyed by block-aligned start. Scan for the key <= off
-	// with the largest offset that is <= off (linear scan; fine for v1).
+	// with the largest offset such that the block strictly covers off
+	// (k <= off < k+len). (linear scan; fine for v1)
 	var best uint64
 	var bestData []byte
 	found := false
 	for k, v := range o.overlay {
-		if k <= off && k+uint64(len(v)) >= off {
+		if k <= off && off < k+uint64(len(v)) {
 			if !found || k > best {
 				best = k
 				bestData = v
@@ -169,6 +176,9 @@ func (o *Overlay) Write(ctx context.Context, off uint64, p []byte) (int, error) 
 		}
 		blk := o.overlay[blkOff]
 		n := copy(blk[offset-blkOff:], remaining)
+		if n == 0 {
+			return 0, io.ErrUnexpectedEOF
+		}
 		offset += uint64(n)
 		remaining = remaining[n:]
 	}
