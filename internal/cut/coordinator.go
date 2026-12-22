@@ -42,6 +42,9 @@ type CutRequest struct {
 	Parent   string // cut to fork from
 	Epoch    uint64
 	Deadline time.Time
+	// Hosts are the participants that must ack. If empty, all known hosts
+	// for the world (or none, stalling the cut) participate.
+	Hosts []string
 }
 
 // CutResult is the outcome of a cut operation.
@@ -82,7 +85,10 @@ func NewCoordinator() *Coordinator {
 	}
 }
 
-// Submit enqueues a cut request. Returns the cut result.
+// Submit enqueues a cut request. Returns the cut result (phase will be
+// PREPARE or a terminal state). The coordinator does not block waiting for
+// host acks; HostAck must be called by the server as host agents ack each
+// phase over gRPC.
 func (c *Coordinator) Submit(req CutRequest) CutResult {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -100,7 +106,7 @@ func (c *Coordinator) Submit(req CutRequest) CutResult {
 		worldID:  req.WorldID,
 		epoch:    req.Epoch,
 		phase:    PhaseIdle,
-		hosts:    nil, // filled by placement scheduler
+		hosts:    req.Hosts,
 		acks:     make(map[string]Phase),
 		deadline: req.Deadline,
 		started:  time.Now(),
@@ -110,16 +116,16 @@ func (c *Coordinator) Submit(req CutRequest) CutResult {
 	c.byWorld[req.WorldID] = append(c.byWorld[req.WorldID], cutID)
 	c.nextEpoch++
 
-	// Advance the protocol synchronously (participant acks are simulated here;
-	// in production they arrive over gRPC streams from host agents).
-	c.advance(inst)
+	// Advance to PREPARE (or terminal if no hosts). Host acks drive further
+	// advancement via HostAck.
+	c.advanceLocked(inst)
 
 	return inst.result
 }
 
 // advance moves the cut instance through phases until it reaches a terminal
-// state (COMMIT or ABORT).
-func (c *Coordinator) advance(inst *cutInstance) {
+// state (COMMIT or ABORT). Caller must hold c.mu.
+func (c *Coordinator) advanceLocked(inst *cutInstance) {
 	for {
 		// Deadline check first: abort if past deadline at any phase,
 		// including while waiting for participant acks.
@@ -188,7 +194,7 @@ func (c *Coordinator) HostAck(cutID string, host string, phase Phase) {
 		return // stale or unknown
 	}
 	inst.acks[host] = phase
-	c.advance(inst)
+	c.advanceLocked(inst)
 }
 
 // Abort triggers an abort for the cut (failure/timeout path).
