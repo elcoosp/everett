@@ -24,3 +24,10 @@ lima/
 # Test artifacts
 coverage.out
 bench/out/
+
+# TLC generated artifacts
+spec/states/
+spec/cut_TTrace_*
+
+# Rust build artifacts
+guest/guestd/target/
