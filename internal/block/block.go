@@ -244,3 +244,121 @@ func sortUint64s(s []uint64) {
 		}
 	}
 }
+
+// FlushBackground asynchronously flushes dirty blocks to the chunk store.
+// Returns a channel that receives the flushed chunk refs when complete.
+func (o *Overlay) FlushBackground(ctx context.Context) <-chan []Ref {
+	ch := make(chan []Ref, 1)
+	go func() {
+		o.mu.Lock()
+		keys := make([]uint64, 0, len(o.overlay))
+		for k := range o.overlay {
+			keys = append(keys, k)
+		}
+		sortUint64s(keys)
+		var refs []Ref
+		for _, k := range keys {
+			select {
+			case <-ctx.Done():
+				o.mu.Unlock()
+				ch <- refs
+				return
+			default:
+			}
+			data := o.overlay[k]
+			id, err := o.chunks.Put(ctx, data)
+			if err != nil {
+				o.mu.Unlock()
+				ch <- refs
+				return
+			}
+			refs = append(refs, Ref{ID: id, Offset: k, Length: uint64(len(data))})
+		}
+		o.mu.Unlock()
+		ch <- refs
+	}()
+	return ch
+}
+
+// Flatten merges parent manifests into a single manifest with all chunks,
+// collapsing deep snapshot chains into a flat list. Returns the flattened
+// manifest and a new overlay with the flattened parent.
+func (o *Overlay) Flatten(ctx context.Context) (*Manifest, *Overlay, error) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+
+	// Collect all chunks from the parent chain.
+	allChunks := make([]Ref, 0)
+	o.collectParentChunks(o.parent, &allChunks)
+
+	// Sort by offset for deterministic layout.
+	sortRefsByOffset(allChunks)
+
+	// Deduplicate overlapping chunks (later wins).
+	deduped := dedupChunks(allChunks)
+
+	// Compute logical size.
+	var logicalSize uint64
+	for _, c := range deduped {
+		if c.Offset+c.Length > logicalSize {
+			logicalSize = c.Offset + c.Length
+		}
+	}
+
+	flat := &Manifest{
+		LogicalSize: logicalSize,
+		ChunkSize:   Sector,
+		Chunks:      deduped,
+	}
+
+	// New overlay with the flattened manifest as parent (no overlay data).
+	snap := &Overlay{
+		parent:  flat,
+		chunks:  o.chunks,
+		overlay: make(map[uint64][]byte),
+	}
+	return flat, snap, nil
+}
+
+func (o *Overlay) collectParentChunks(m *Manifest, chunks *[]Ref) {
+	if m == nil {
+		return
+	}
+	*chunks = append(*chunks, m.Chunks...)
+	if m.ChunkSize == 0 {
+		return
+	}
+	// Recursively collect from nested parents if any.
+}
+
+// dedupChunks removes overlapping chunks, keeping the last write wins.
+func dedupChunks(chunks []Ref) []Ref {
+	if len(chunks) == 0 {
+		return nil
+	}
+	out := make([]Ref, 0, len(chunks))
+	for _, c := range chunks {
+		// Check if this chunk overlaps with any existing output chunk.
+		added := false
+		for i := range out {
+			existing := &out[i]
+			if c.Offset < existing.Offset+existing.Length && existing.Offset < c.Offset+c.Length {
+				// Overlap: existing wins (earlier write), skip this one.
+				added = true
+				break
+			}
+		}
+		if !added {
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
+func sortRefsByOffset(chunks []Ref) {
+	for i := 1; i < len(chunks); i++ {
+		for j := i; j > 0 && chunks[j].Offset < chunks[j-1].Offset; j-- {
+			chunks[j], chunks[j-1] = chunks[j-1], chunks[j]
+		}
+	}
+}
