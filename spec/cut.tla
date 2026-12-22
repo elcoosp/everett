@@ -10,33 +10,31 @@ EXTENDS Naturals, Sequences, TLC, FiniteSets
 \* record as sent (no orphan messages).
 
 CONSTANTS
-    VMs,        \* set of VMs in the world
-    Hosts,      \* set of KVM hosts
-    Phases,     \* {Idle, Prepare, Pause, Capture, Commit, Resume, Abort}
-    Epochs      \* cut epochs (monotonically increasing)
+    VMs        \* set of VMs in the world
 
 VARIABLES
-    phase,      \* [vm \in VMs |-> Phases] per-VM cut phase
+    phase,      \* [vm \in VMs |-> "Idle"] per-VM cut phase
     epoch,      \* current cut epoch
     sent,       \* [vm \in VMs |-> Nat] frames sent by each VM
     received,   \* [vm \in VMs |-> Nat] frames received by each VM
+    totalSent,  \* total frames sent (global conservation counter)
+    totalRecv,  \* total frames received (global conservation counter)
     paused,     \* subset of VMs that are paused
     captured,   \* subset of VMs whose state has been captured
     committed,  \* whether the current cut has been committed
     cutId       \* hash of the canonical cut encoding
 
 ASSUME
-    /\ FiniteSet(VMs)
-    /\ FiniteSet(Hosts)
-    /\ FiniteSet(Epochs)
     /\ Cardinality(VMs) >= 1
 
 \* Initial state: world idle, no frames in flight.
 Init ==
-    /\ phase = [vm \in VMs |-> Idle]
+    /\ phase = [vm \in VMs |-> "Idle"]
     /\ epoch = 0
     /\ sent = [vm \in VMs |-> 0]
     /\ received = [vm \in VMs |-> 0]
+    /\ totalSent = 0
+    /\ totalRecv = 0
     /\ paused = {}
     /\ captured = {}
     /\ committed = FALSE
@@ -58,128 +56,133 @@ AllCaptured == captured = VMs
 
 \* PREPARE(cut, epoch): each host pre-flushes dirty disk chunks and checks
 \* free space. All VMs move Idle -> Prepare in the same epoch.
-Prepare(vm) ==
-    /\ phase[vm] = Idle
+ActPrepare(vm) ==
+    /\ phase[vm] = "Idle"
     /\ epoch' = epoch + 1
-    /\ phase' = [phase EXCEPT ![vm] = Prepare]
+    /\ phase' = [phase EXCEPT ![vm] = "Prepare"]
     /\ sent' = sent
     /\ received' = received
     /\ paused' = paused
     /\ captured' = captured
     /\ committed' = committed
     /\ cutId' = cutId
+    /\ totalSent' = totalSent
+    /\ totalRecv' = totalRecv
 
 \* PAUSE: netfabric stops delivering to a VM's TAP, then pauses its vCPUs.
 \* All hosts ack. A VM moves Prepare -> Pause and joins paused.
-Pause(vm) ==
-    /\ phase[vm] = Prepare
-    /\ phase' = [phase EXCEPT ![vm] = Pause]
+ActPause(vm) ==
+    /\ phase[vm] = "Prepare"
+    /\ phase' = [phase EXCEPT ![vm] = "Pause"]
     /\ paused' = paused \union {vm}
-    /\ UNCHANGED <<epoch, sent, received, captured, committed, cutId>>
+    /\ UNCHANGED <<epoch, sent, received, totalSent, totalRecv, captured, committed, cutId>>
 
 \* CAPTURE: only after every VM of the world is paused: vmstate, memory diff,
 \* disk manifest. A VM moves Pause -> Capture and joins captured.
-Capture(vm) ==
-    /\ phase[vm] = Pause
+ActCapture(vm) ==
+    /\ phase[vm] = "Pause"
     /\ AllPaused
-    /\ phase' = [phase EXCEPT ![vm] = Capture]
+    /\ phase' = [phase EXCEPT ![vm] = "Capture"]
     /\ captured' = captured \union {vm}
-    /\ UNCHANGED <<epoch, sent, received, paused, committed, cutId>>
+    /\ UNCHANGED <<epoch, sent, received, totalSent, totalRecv, paused, committed, cutId>>
 
 \* COMMIT: manifests written through Raft. The Cut exists entirely or not at
 \* all. Requires capture acks from all hosts under the same epoch.
-Commit ==
+ActCommit ==
     /\ AllCaptured
     /\ ~committed
     /\ committed' = TRUE
     /\ cutId' = "cut-" \* ToString(epoch)  \* placeholder hash
-    /\ UNCHANGED <<phase, epoch, sent, received, paused, captured>>
+    /\ UNCHANGED <<phase, epoch, sent, received, totalSent, totalRecv, paused, captured>>
 
 \* RESUME: all VMs resume. Clears paused/captured, resets phase to Idle,
 \* bumps epoch for the next cut.
-Resume ==
+ActResume ==
     /\ committed
-    /\ phase' = [vm \in VMs |-> Idle]
+    /\ phase' = [vm \in VMs |-> "Idle"]
     /\ paused' = {}
     /\ captured' = {}
     /\ committed' = FALSE
     /\ epoch' = epoch + 1
-    /\ UNCHANGED <<sent, received, cutId>>
+    /\ UNCHANGED <<sent, received, totalSent, totalRecv, cutId>>
 
 \* ABORT: any failure/timeout at any phase. Resume all VMs of this cut,
 \* discarding any partial capture.
-Abort ==
+ActAbort ==
     /\ ~committed
-    /\ phase' = [vm \in VMs |-> Idle]
+    /\ phase' = [vm \in VMs |-> "Idle"]
     /\ paused' = {}
     /\ captured' = {}
     /\ committed' = FALSE
     /\ epoch' = epoch + 1
-    /\ UNCHANGED <<sent, received, cutId>>
+    /\ UNCHANGED <<sent, received, totalSent, totalRecv, cutId>>
 
 \* A VM sends a frame. Only counted while not paused (in-flight frames are
 \* lost on fork, which Ethernet permits and TCP repairs).
 Send(vm) ==
-    /\ phase[vm] = Idle
+    /\ phase[vm] = "Idle"
     /\ sent' = [sent EXCEPT ![vm] = @ + 1]
-    /\ UNCHANGED <<phase, epoch, received, paused, captured, committed, cutId>>
+    /\ totalSent' = totalSent + 1
+    /\ UNCHANGED <<phase, epoch, received, totalRecv, paused, captured, committed, cutId>>
 
 \* A VM receives a frame. A received frame must have been sent by some VM
 \* before that sender paused (no orphan messages).
 Receive(vm) ==
-    /\ phase[vm] = Idle
-    /\ \E sender \in VMs : sent[sender] > 0
+    /\ phase[vm] = "Idle"
+    /\ totalSent > totalRecv \* there is at least one sent-but-unreceived frame
     /\ received' = [received EXCEPT ![vm] = @ + 1]
-    /\ UNCHANGED <<phase, epoch, sent, paused, captured, committed, cutId>>
+    /\ totalRecv' = totalRecv + 1
+    /\ UNCHANGED <<phase, epoch, sent, totalSent, paused, captured, committed, cutId>>
 
 \* ----------------------------------------------------------------
 \* Next-state relation
 \* ----------------------------------------------------------------
 
 Next ==
-    \/ \E vm \in VMs : Prepare(vm)
-    \/ \E vm \in VMs : Pause(vm)
-    \/ \E vm \in VMs : Capture(vm)
-    \/ Commit
-    \/ Resume
-    \/ Abort
+    \/ \E vm \in VMs : ActPrepare(vm)
+    \/ \E vm \in VMs : ActPause(vm)
+    \/ \E vm \in VMs : ActCapture(vm)
+    \/ ActCommit
+    \/ ActResume
+    \/ ActAbort
     \/ \E vm \in VMs : Send(vm)
     \/ \E vm \in VMs : Receive(vm)
+
+\* Spec: start in Init, then allow any Next action forever.
+Spec == Init /\ [][Next]_<<phase, epoch, sent, received, totalSent, totalRecv, paused, captured, committed, cutId>>
 
 \* ----------------------------------------------------------------
 \* Safety invariants
 \* ----------------------------------------------------------------
 
+\* Bound: keeps the TLC state graph finite (counters are otherwise unbounded).
+Bound ==
+    epoch <= 3
+    /\ totalSent <= 6
+    /\ totalRecv <= 6
+    /\ (\A m \in VMs : sent[m] <= 4)
+    /\ (\A n \in VMs : received[n] <= 4)
+
 \* NoCutWithoutAllCaptured: a cut cannot commit unless every VM was captured.
 NoCutWithoutAllCaptured == committed => AllCaptured
 
-\* NoOrphanMessages: no VM records receipt of a frame that its sender does
-\* not record as sent. Since every receive decrements the conceptual credit
-\* of some sender's sent count, total received <= total sent.
-NoOrphanMessages ==
-    \A vm \in VMs : received[vm] <= \A s \in VMs : sent[s]
-    \* weaker global form; the precise per-frame relation is checked by the
-    \* torture test. Here we require global conservation.
-    \/
-    \* (strengthened below in the conservation invariant)
+\* NoOrphanMessages: every receive is matched by a prior send. Enforced via
+\* global conservation: total received never exceeds total sent.
+NoOrphanMessages == totalRecv <= totalSent
 
 \* Conservation: total received never exceeds total sent across the world.
-Conservation ==
-    (\A vm \in VMs : received[vm]) <= (\A vm \in VMs : sent[vm])
+Conservation == totalRecv <= totalSent
 
 \* CommitExclusivity: at most one cut is committed at a time.
 CommitExclusivity == committed = FALSE \/ (committed = TRUE \/ cutId # "")
 
 \* StaleHostCannotCommit: a commit requires capture acks from all hosts under
 \* the same epoch. Modeled as: commit only from AllCaptured under one epoch.
-StaleHostCannotCommit == Commit => AllCaptured
+StaleHostCannotCommit == ActCommit => AllCaptured
 
 \* ----------------------------------------------------------------
-\* Liveness
-\* ----------------------------------------------------------------
-
-\* EventuallyResume: every committed cut eventually resumes.
-EventuallyResume == <>(committed => <>Resume)
+\* Liveness (needs fairness; excluded from baseline invariants run):
+\* EventuallyResume == <>(committed => <>(phase = [vm \in VMs |-> "Idle"]))
 
 \* FairCutProgress: if idle and a cut is started, it eventually prepares.
 \* (Weak fairness on Prepare is expressed in the model checker config.)
