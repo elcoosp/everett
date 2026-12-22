@@ -3,7 +3,7 @@
 // It runs the Raft-based control plane (3 replicas) that owns worlds, cuts,
 // leases, placement and GC.
 //
-// gRPC services (see docs/architecture.md §10) are wired in M4:
+// gRPC services (see docs/architecture.md §10):
 //
 //	service Worlds {
 //	  rpc Create(CreateWorldRequest)   returns (Operation);
@@ -20,16 +20,19 @@ import (
 	"context"
 	"flag"
 	"log"
+	"net"
 	"os/signal"
 	"syscall"
 
+	"everett/internal/control"
 	"everett/internal/control/fsm"
 	"everett/internal/control/scheduler"
 	"everett/internal/cut"
+	"google.golang.org/grpc"
 )
 
 var (
-	listenAddr = flag.String("listen", "127.0.0.1:50051", "control plane listen address (grpc in M4)")
+	listenAddr = flag.String("listen", "127.0.0.1:50051", "control plane listen address (grpc)")
 	nodeID     = flag.Uint("node-id", 1, "raft node id (unique per replica)")
 	dataDir    = flag.String("data-dir", "/var/lib/everettd", "raft + pebble data directory")
 )
@@ -39,18 +42,34 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	log.Printf("everettd starting node-id=%d listen=%s (grpc wired in M4)", *nodeID, *listenAddr)
+	log.Printf("everettd starting node-id=%d listen=%s", *nodeID, *listenAddr)
 
-	// State machine + scheduler + cut coordinator (M4).
+	// State machine + scheduler + cut coordinator.
 	sm := fsm.NewFSM(&noopStateMachine{})
 	_ = sm
-	_ = scheduler.NewScheduler()
+	sched := scheduler.NewScheduler()
 	coord := cut.NewCoordinator()
-	// Coordinator drives cuts (PREPARE->PAUSE->CAPTURE->COMMIT->RESUME/ABORT).
-	// Participants ack over gRPC HostAgent sessions once guest access is available.
-	_ = coord
 
-	<-ctx.Done()
+	// gRPC server with Worlds + HostAgent services.
+	srv := server.NewServer(coord, sm, sched)
+
+	lis, err := net.Listen("tcp", *listenAddr)
+	if err != nil {
+		log.Fatalf("everettd: listen %s: %v", *listenAddr, err)
+	}
+	gs := grpc.NewServer()
+	srv.Register(gs)
+
+	go func() {
+		<-ctx.Done()
+		gs.GracefulStop()
+	}()
+
+	log.Printf("everettd gRPC listening on %s", *listenAddr)
+	if err := gs.Serve(lis); err != nil && err != context.Canceled {
+		log.Fatalf("everettd: serve: %v", err)
+	}
+
 	log.Println("everettd stopped")
 }
 
