@@ -76,10 +76,18 @@ func Parse(data []byte) (*cut.World, error) {
 		f.Spec.Egress.Mode = "deny"
 	}
 	w := &cut.World{
-		ID:   fmt.Sprintf("world-%d", len(f.Spec.VMs)),
+		ID:   "world-" + f.Name,
 		Name: f.Name,
 	}
+	vmIDs := make(map[string]bool)
 	for _, v := range f.Spec.VMs {
+		if v.ID == "" {
+			return nil, fmt.Errorf("world: vm missing id")
+		}
+		if vmIDs[v.ID] {
+			return nil, fmt.Errorf("world: duplicate vm id %q", v.ID)
+		}
+		vmIDs[v.ID] = true
 		vm := cut.VMConfig{
 			ID:       v.ID,
 			VCPU:     v.VCPU,
@@ -95,10 +103,26 @@ func Parse(data []byte) (*cut.World, error) {
 		}
 		w.VMs = append(w.VMs, vm)
 	}
+	netIDs := make(map[string]bool)
 	for _, n := range f.Spec.Networks {
+		if n.ID == "" {
+			return nil, fmt.Errorf("world: network missing id")
+		}
+		if netIDs[n.ID] {
+			return nil, fmt.Errorf("world: duplicate network id %q", n.ID)
+		}
+		netIDs[n.ID] = true
 		w.Networks = append(w.Networks, cut.NetConfig{ID: n.ID, CIDR: n.CIDR})
 	}
+	diskIDs := make(map[string]bool)
 	for _, d := range f.Spec.Disks {
+		if d.ID == "" {
+			return nil, fmt.Errorf("world: disk missing id")
+		}
+		if diskIDs[d.ID] {
+			return nil, fmt.Errorf("world: duplicate disk id %q", d.ID)
+		}
+		diskIDs[d.ID] = true
 		w.Disks = append(w.Disks, cut.DiskConfig{ID: d.ID, Size: d.Size})
 	}
 	w.Egress = cut.EgressPolicy{Mode: f.Spec.Egress.Mode}
