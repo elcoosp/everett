@@ -158,6 +158,35 @@ func (g *Gateway) StubDNS(name string) string {
 	return g.stubs[name]
 }
 
+// ResolveDNS resolves a name using the stub table. Returns the stubbed IP and
+// true if a stub exists, or empty and false otherwise. Used by the netfabric
+// DNS proxy in stub mode.
+func (g *Gateway) ResolveDNS(name string) (string, bool) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	ip, ok := g.stubs[name]
+	return ip, ok
+}
+
+// DNSStubCount returns the number of DNS stubs registered.
+func (g *Gateway) DNSStubCount() int {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return len(g.stubs)
+}
+
+// RecordHTTP stores a recorded HTTP response for a request key (replay mode).
+// Alias for RecordReplay.
+func (g *Gateway) RecordHTTP(key string, response []byte) {
+	g.RecordReplay(key, response)
+}
+
+// ReplayHTTP returns the recorded HTTP response for a request key, or nil if
+// none. Alias for ReplayResponse.
+func (g *Gateway) ReplayHTTP(key string) ([]byte, bool) {
+	return g.ReplayResponse(key)
+}
+
 // RecordReplay stores a recorded response for a request key (replay mode).
 func (g *Gateway) RecordReplay(key string, response []byte) {
 	g.mu.Lock()
