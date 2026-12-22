@@ -13,6 +13,7 @@ package pager
 import (
 	"context"
 	"io"
+	"sync"
 )
 
 // ChunkID is a content address of a 2 MiB transfer chunk.
@@ -31,9 +32,33 @@ type Fault struct {
 	Write bool   // true for a write fault
 }
 
+// chunkCache is a small LRU-ish cache of resolved memory chunks.
+type chunkCache struct {
+	mu   sync.Mutex
+	data map[ChunkID][]byte
+}
+
+func newChunkCache() *chunkCache {
+	return &chunkCache{data: make(map[ChunkID][]byte)}
+}
+
+func (c *chunkCache) get(id ChunkID) ([]byte, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	d, ok := c.data[id]
+	return d, ok
+}
+
+func (c *chunkCache) put(id ChunkID, data []byte) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.data[id] = append([]byte(nil), data...)
+}
+
 // Pager serves userfaultfd faults lazily from a PageSource, recording the
 // fault order of the first restore to prefetch it on subsequent restores.
 type Pager struct {
+	mu       sync.Mutex
 	src      PageSource
 	cache    *chunkCache
 	prefetch []uint64 // recorded fault order
@@ -48,30 +73,57 @@ func New(src PageSource) *Pager {
 // into dst via UFFDIO_COPY semantics (private pages).
 func (p *Pager) HandleFault(ctx context.Context, f Fault, dst io.WriterAt) error {
 	id := chunkIDForAddr(f.Addr)
-	if err := p.src.ReadChunk(ctx, id, make([]byte, f.Size)); err != nil {
+
+	// Check cache first.
+	if data, ok := p.cache.get(id); ok {
+		_, err := dst.WriteAt(data, int64(f.Addr))
+		p.mu.Lock()
+		p.recordLocked(f.Page)
+		p.mu.Unlock()
 		return err
 	}
-	p.record(f.Page)
-	return nil
+
+	// Read from source and cache.
+	buf := make([]byte, f.Size)
+	if err := p.src.ReadChunk(ctx, id, buf); err != nil {
+		return err
+	}
+	p.cache.put(id, buf)
+	_, err := dst.WriteAt(buf, int64(f.Addr))
+
+	p.mu.Lock()
+	p.recordLocked(f.Page)
+	p.mu.Unlock()
+	return err
 }
 
-// record appends a faulted page to the recorded order.
-func (p *Pager) record(page uint64) {
+// recordLocked appends a faulted page to the recorded order (caller holds mu).
+func (p *Pager) recordLocked(page uint64) {
 	p.prefetch = append(p.prefetch, page)
 }
 
 // PrefetchOrder returns the recorded fault order for prefetching.
 func (p *Pager) PrefetchOrder() []uint64 {
+	p.mu.Lock()
+	defer p.mu.Unlock()
 	out := make([]uint64, len(p.prefetch))
 	copy(out, p.prefetch)
 	return out
 }
 
-func chunkIDForAddr(addr uint64) ChunkID {
-	var id ChunkID
-	return id
+// ClearPrefetch resets the recorded fault order.
+func (p *Pager) ClearPrefetch() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.prefetch = nil
 }
 
-type chunkCache struct{}
-
-func newChunkCache() *chunkCache { return &chunkCache{} }
+// chunkIDForAddr maps a guest virtual address to a 2 MiB content-addressed
+// chunk ID. This is a deterministic hash of the address.
+func chunkIDForAddr(addr uint64) ChunkID {
+	var id ChunkID
+	for i := 0; i < 8; i++ {
+		id[i] = byte(addr >> (8 * uint(i)))
+	}
+	return id
+}
