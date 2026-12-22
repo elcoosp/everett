@@ -20,12 +20,12 @@ import (
 	"context"
 	"flag"
 	"log"
-	"os"
 	"os/signal"
 	"syscall"
 
 	"everett/internal/control/fsm"
 	"everett/internal/control/scheduler"
+	"everett/internal/cut"
 )
 
 var (
@@ -41,12 +41,15 @@ func main() {
 
 	log.Printf("everettd starting node-id=%d listen=%s (grpc wired in M4)", *nodeID, *listenAddr)
 
-	// State machine + scheduler (M4).
-	_ = fsm.NewFSM(&noopStateMachine{})
+	// State machine + scheduler + cut coordinator (M4).
+	sm := fsm.NewFSM(&noopStateMachine{})
+	_ = sm
 	_ = scheduler.NewScheduler()
+	coord := cut.NewCoordinator()
+	// Coordinator drives cuts (PREPARE->PAUSE->CAPTURE->COMMIT->RESUME/ABORT).
+	// Participants ack over gRPC HostAgent sessions once guest access is available.
+	_ = coord
 
-	_ = ctx
-	_ = os.Args
 	<-ctx.Done()
 	log.Println("everettd stopped")
 }
