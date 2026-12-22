@@ -222,10 +222,49 @@ type Diff struct {
 	TimelineDiff []string
 }
 
+// Compute compares branch results and populates DiskDiff and TimelineDiff.
+func (d *Diff) Compute(resA, resB *BranchResult) {
+	// Disk diff: compare logs line by line.
+	seenA := make(map[string]bool)
+	for _, l := range resA.Logs {
+		seenA[l] = true
+	}
+	for _, l := range resB.Logs {
+		if !seenA[l] {
+			d.DiskDiff = append(d.DiskDiff, l)
+		}
+	}
+	// Timeline diff: compare step actions.
+	seenATimeline := make(map[string]bool)
+	for _, e := range resA.Timeline {
+		seenATimeline[e.Action+e.Detail] = true
+	}
+	for _, e := range resB.Timeline {
+		if !seenATimeline[e.Action+e.Detail] {
+			d.TimelineDiff = append(d.TimelineDiff, e.Action+":"+e.Detail)
+		}
+	}
+}
+
 // Bisect searches a sequence of steps by forking from intermediate Cuts.
 type Bisect struct {
 	Steps []Step
 	Bad   int // index of first known-bad step
+}
+
+// Find performs binary search over steps to locate the first bad step.
+// evaluate(i) should return true if step i is bad.
+func (b *Bisect) Find(evaluate func(int) bool) int {
+	lo, hi := 0, b.Bad
+	for lo < hi {
+		mid := (lo + hi) / 2
+		if evaluate(mid) {
+			hi = mid
+		} else {
+			lo = mid + 1
+		}
+	}
+	return lo
 }
 
 // EvalLogOracle scans log text for a deny pattern; returns true if a violation
