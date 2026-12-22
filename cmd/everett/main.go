@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"everett/internal/cut"
+	"everett/internal/world"
 )
 
 func main() {
@@ -62,13 +63,19 @@ func cmdUp(args []string, coord *cut.Coordinator) {
 	fs := flag.NewFlagSet("up", flag.ExitOnError)
 	fs.String("f", "", "world YAML file")
 	_ = fs.Parse(args)
-	worldName := fs.Arg(0)
-	if worldName == "" {
+	worldPath := fs.Lookup("f").Value.String()
+	if worldPath == "" {
 		fmt.Fprintln(os.Stderr, "usage: everett up -f <world.yaml>")
 		os.Exit(2)
 	}
-	fmt.Printf("everett up: world %q created (M1)\n", worldName)
+	w, err := world.ParseFile(worldPath)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "everett up: %v\n", err)
+		os.Exit(1)
+	}
 	_ = coord
+	fmt.Printf("everett up: world %q created with %d VM(s), %d net(s), %d disk(s), egress=%s\n",
+		w.Name, len(w.VMs), len(w.Networks), len(w.Disks), w.Egress.Mode)
 }
 
 func cmdCheckpoint(args []string, coord *cut.Coordinator) {

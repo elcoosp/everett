@@ -1,0 +1,65 @@
+# Example world: 5 VMs (k3s, Postgres, NATS, app, loadbalancer).
+# M1 sample; the headline demo (M5) extends this with a migration matrix.
+apiVersion: everett/v1
+kind: World
+metadata: shop
+spec:
+  vms:
+    - id: k3s
+      vcpu: 2
+      mem_mb: 2048
+      kernel: /var/lib/everett/kernels/vmlinuz
+      boot_args: "console=ttyS0"
+      nics:
+        - id: eth0
+          mac: "00:11:22:33:44:01"
+          ip: 10.0.0.10
+          net: lan
+      drives:
+        - id: root
+          image: oci://registry.example.com/k3s:latest
+          size_gb: 20
+    - id: db
+      vcpu: 2
+      mem_mb: 4096
+      kernel: /var/lib/everett/kernels/vmlinuz
+      nics:
+        - id: eth0
+          mac: "00:11:22:33:44:02"
+          ip: 10.0.0.20
+          net: lan
+    - id: nats
+      vcpu: 1
+      mem_mb: 1024
+      kernel: /var/lib/everett/kernels/vmlinuz
+      nics:
+        - id: eth0
+          mac: "00:11:22:33:44:03"
+          ip: 10.0.0.30
+          net: lan
+    - id: app
+      vcpu: 2
+      mem_mb: 2048
+      kernel: /var/lib/everett/kernels/vmlinuz
+      nics:
+        - id: eth0
+          mac: "00:11:22:33:44:04"
+          ip: 10.0.0.40
+          net: lan
+    - id: lb
+      vcpu: 1
+      mem_mb: 512
+      kernel: /var/lib/everett/kernels/vmlinuz
+      nics:
+        - id: eth0
+          mac: "00:11:22:33:44:05"
+          ip: 10.0.0.5
+          net: lan
+  networks:
+    - id: lan
+      cidr: 10.0.0.0/24
+  disks:
+    - id: root
+      size: 100
+  egress:
+    mode: deny
