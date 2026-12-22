@@ -16,6 +16,7 @@ package seal
 
 import (
 	"context"
+	"errors"
 	"net"
 	"sync"
 )
@@ -51,16 +52,23 @@ type Rule struct {
 
 // Gateway enforces egress policy for a world.
 type Gateway struct {
-	mu    sync.Mutex
-	world WorldID
-	mode  Mode
-	rules []Rule
-	log   []Attempt
+	mu     sync.Mutex
+	world  WorldID
+	mode   Mode
+	rules  []Rule
+	log    []Attempt
+	stubs  map[string]string // DNS name -> stubbed IP (stub mode)
+	replay map[string][]byte // request key -> recorded response (replay mode)
 }
 
 // New creates a seal gateway for the world in the given mode.
 func New(world WorldID, mode Mode) *Gateway {
-	return &Gateway{world: world, mode: mode}
+	return &Gateway{
+		world:  world,
+		mode:   mode,
+		stubs:  make(map[string]string),
+		replay: make(map[string][]byte),
+	}
 }
 
 // SetMode changes the seal mode.
@@ -74,26 +82,33 @@ func (g *Gateway) SetMode(mode Mode) {
 func (g *Gateway) Check(ctx context.Context, proto, dst string) (bool, error) {
 	g.mu.Lock()
 	attempt := Attempt{WorldID: string(g.world), Proto: proto, Dst: dst}
-	allowed := g.evaluate(dst)
+	allowed, reason := g.evaluate(dst)
 	attempt.Allowed = allowed
+	attempt.Reason = reason
 	g.log = append(g.log, attempt)
 	g.mu.Unlock()
 	_ = ctx
 	return allowed, nil
 }
 
-func (g *Gateway) evaluate(dst string) bool {
+func (g *Gateway) evaluate(dst string) (bool, string) {
 	switch g.mode {
 	case ModeDeny:
-		return false
+		return false, "egress denied by world seal"
 	case ModeAllow:
-		return g.matchesRule(dst)
+		if g.matchesRule(dst) {
+			return true, "allowlist match"
+		}
+		return false, "not on allowlist"
 	case ModeStub:
-		return true // declarative fakes always "succeed"
+		return true, "stubbed response"
 	case ModeReplay:
-		return true // serve recorded response
+		if _, ok := g.replay[dst]; ok {
+			return true, "replay hit"
+		}
+		return true, "replay miss (synthesized)"
 	default:
-		return false
+		return false, "unknown seal mode"
 	}
 }
 
@@ -102,10 +117,20 @@ func (g *Gateway) matchesRule(dst string) bool {
 	if err != nil {
 		host = dst
 	}
+	// Host match.
 	for _, r := range g.rules {
 		for _, h := range r.Hosts {
 			if host == h {
 				return true
+			}
+		}
+		// CIDR match.
+		if r.Network != "" {
+			_, cidr, err := net.ParseCIDR(r.Network)
+			if err == nil {
+				if ip := net.ParseIP(host); ip != nil && cidr.Contains(ip) {
+					return true
+				}
 			}
 		}
 	}
@@ -119,6 +144,35 @@ func (g *Gateway) AddRule(r Rule) {
 	g.rules = append(g.rules, r)
 }
 
+// AddStubDNS adds a declarative DNS fake: name -> stubbed IP.
+func (g *Gateway) AddStubDNS(name, ip string) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.stubs[name] = ip
+}
+
+// StubDNS returns the stubbed IP for a name, or empty if none.
+func (g *Gateway) StubDNS(name string) string {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.stubs[name]
+}
+
+// RecordReplay stores a recorded response for a request key (replay mode).
+func (g *Gateway) RecordReplay(key string, response []byte) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.replay[key] = response
+}
+
+// ReplayResponse returns the recorded response for a key, or nil if none.
+func (g *Gateway) ReplayResponse(key string) ([]byte, bool) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	resp, ok := g.replay[key]
+	return resp, ok
+}
+
 // Log returns a copy of the egress attempt log.
 func (g *Gateway) Log() []Attempt {
 	g.mu.Lock()
@@ -126,4 +180,19 @@ func (g *Gateway) Log() []Attempt {
 	out := make([]Attempt, len(g.log))
 	copy(out, g.log)
 	return out
+}
+
+var ErrNotAllowed = errors.New("seal: egress not allowed")
+
+// CheckStrict returns an error when egress is not allowed, useful for callers
+// that want to fail fast on blocked egress.
+func (g *Gateway) CheckStrict(ctx context.Context, proto, dst string) error {
+	allowed, err := g.Check(ctx, proto, dst)
+	if err != nil {
+		return err
+	}
+	if !allowed {
+		return ErrNotAllowed
+	}
+	return nil
 }

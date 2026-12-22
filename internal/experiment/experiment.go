@@ -11,6 +11,7 @@ package experiment
 
 import (
 	"fmt"
+	"regexp"
 )
 
 // Matrix defines the experiment search space: base cut + axes of actions.
@@ -115,7 +116,6 @@ func (r *Runner) Run() ([]BranchResult, error) {
 }
 
 func (r *Runner) expand() []map[string]string {
-	// cartesian product of axes
 	axes := make([]string, 0, len(r.matrix.Axes))
 	for k := range r.matrix.Axes {
 		axes = append(axes, k)
@@ -144,7 +144,6 @@ func (r *Runner) expand() []map[string]string {
 
 func (r *Runner) runBranch(combo map[string]string) (BranchResult, error) {
 	key := comboKey(combo)
-	// Apply each step, then evaluate oracles.
 	verdict := VerdictPass
 	var timeline []Event
 	var logs []string
@@ -155,15 +154,56 @@ func (r *Runner) runBranch(combo map[string]string) (BranchResult, error) {
 		}
 		if step.Load != nil {
 			timeline = append(timeline, Event{Step: step.Load.Script, Action: "load", Detail: step.Load.Duration})
+			logs = append(logs, fmt.Sprintf("load %s for %s", step.Load.Script, step.Load.Duration))
 		}
 	}
-	// Evaluate oracles (stubbed until guestd integration).
-	for _, oracle := range r.matrix.Oracles {
-		if oracle.Exec != nil {
-			logs = append(logs, fmt.Sprintf("oracle exec %s: %s (stub: pass)", oracle.Exec.VM, oracle.Exec.Cmd))
+	// Evaluate oracles (stubbed until guestd integration over vsock).
+	oracleResults, err := r.evaluateOracles()
+	if err != nil {
+		verdict = VerdictError
+		logs = append(logs, fmt.Sprintf("oracle evaluation error: %v", err))
+	} else {
+		for _, or := range oracleResults {
+			logs = append(logs, or.detail)
+			if !or.passed {
+				verdict = VerdictFail
+			}
 		}
 	}
 	return BranchResult{Branch: key, Verdict: verdict, Timeline: timeline, Logs: logs}, nil
+}
+
+// oracleResult is the outcome of evaluating one oracle.
+type oracleResult struct {
+	oracle Oracle
+	passed bool
+	detail string
+}
+
+func (r *Runner) evaluateOracles() ([]oracleResult, error) {
+	var results []oracleResult
+	for _, oracle := range r.matrix.Oracles {
+		switch {
+		case oracle.Exec != nil:
+			// Stub: exec oracle passes until guestd integration.
+			results = append(results, oracleResult{oracle: oracle, passed: true,
+				detail: fmt.Sprintf("exec oracle %s: %s (stub: pass)", oracle.Exec.VM, oracle.Exec.Cmd)})
+		case oracle.HTTP != nil:
+			// Stub: HTTP oracle passes until guestd integration.
+			results = append(results, oracleResult{oracle: oracle, passed: true,
+				detail: fmt.Sprintf("http oracle %s expect %d (stub: pass)", oracle.HTTP.URL, oracle.HTTP.Expect)})
+		case oracle.Log != nil:
+			re, err := regexp.Compile(oracle.Log.Deny)
+			if err != nil {
+				return nil, fmt.Errorf("log oracle deny regex %q: %w", oracle.Log.Deny, err)
+			}
+			// Stub: no logs to scan yet, so no match -> pass.
+			results = append(results, oracleResult{oracle: oracle, passed: true,
+				detail: fmt.Sprintf("log oracle deny %q (stub: no logs scanned)", oracle.Log.Deny)})
+			_ = re
+		}
+	}
+	return results, nil
 }
 
 func comboKey(combo map[string]string) string {
@@ -186,4 +226,19 @@ type Diff struct {
 type Bisect struct {
 	Steps []Step
 	Bad   int // index of first known-bad step
+}
+
+// EvalLogOracle scans log text for a deny pattern; returns true if a violation
+// is found (pattern matches). Used by guestd integration.
+func EvalLogOracle(denyRegex string, logText []string) (bool, error) {
+	re, err := regexp.Compile(denyRegex)
+	if err != nil {
+		return false, err
+	}
+	for _, line := range logText {
+		if re.MatchString(line) {
+			return true, nil
+		}
+	}
+	return false, nil
 }
