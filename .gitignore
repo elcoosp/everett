@@ -1,0 +1,26 @@
+# Binaries
+/everett
+/everettd
+/everett-host
+
+# Go
+*.exe
+/vendor/
+/go.work.sum
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+
+# macOS
+.DS_Store
+
+# Lima
+lima/
+
+# Test artifacts
+coverage.out
+bench/out/

@@ -1,0 +1,64 @@
+name: CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - run: go vet ./...
+      - run: gofmt -l . || true
+
+  unit:
+    needs: lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - run: go test ./...
+
+  unit-race:
+    needs: lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - run: go test -race ./...
+
+  kvm-e2e:
+    needs: lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - id: kvm-check
+        run: |
+          if [ -c /dev/kvm ]; then echo "kvm=available" >> $GITHUB_OUTPUT; else echo "kvm=unavailable" >> $GITHUB_OUTPUT; fi
+      - if: steps.kvm-check.outputs.kvm == 'available'
+        name: KVM e2e
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - if: steps.kvm-check.outputs.kvm == 'available'
+        name: Run KVM e2e
+        run: go test ./test/e2e/...
+
+  # arm64 e2e and torture runs are local (per roadmap); not run on
+  # hosted runners. No self-hosted runner is attached to a public repo.
