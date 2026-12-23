@@ -118,7 +118,7 @@ Worlds are YAML (`apiVersion: everett/v1`, `kind: World`) describing VMs, networ
 > Everett is **experimental / pre-v1**. The consistent-cut protocol, fork storage/manifests, network fault injection, and the workload/crash torture suites are implemented and passing under `go test -race ./...`. Live-VM end-to-end (Firecracker + `guestd` over vsock/UDS) is blocked by a known Lima guest-SSH issue (`docs/BUG-0001-lima-guest-ssh.md`), vsock is compile-verified but not runtime-tested, and several CLI commands (`run`, `diff`, `rm`) and the `world@cut` fork path are stubs or submit-only (M1/M5). Performance targets in `docs/architecture.md` are not yet measured; `bench/` scripts are in place for when they are.
 
 - **Platforms:** arm64 (macOS host via Lima `vz` with nested virtualization, or Linux KVM). Control plane, host agent, and CLI are Go 1.27.5; the guest agent is Rust.
-- **Known limits:** no multi-host cuts or Raft control plane yet (M4); no dedup/incremental storage or GC yet (M3); live e2e pending; no license file yet.
+- **Known limits:** no multi-host cuts or Raft control plane yet (M4); no dedup/incremental storage or GC yet (M3); live e2e pending.
 - **Support:** open an issue at https://github.com/elcoosp/everett/issues.
 
 ## Learn more
@@ -129,3 +129,7 @@ Worlds are YAML (`apiVersion: everett/v1`, `kind: World`) describing VMs, networ
 - [Example world](examples/shop.world.yaml) — a 5-VM shop cluster
 - [Benchmark scripts](bench/) — fork latency, pause, branch memory, torture
 - [Cut specification](spec/cut.tla) — TLA+ model validated with TLC
+
+## License
+
+Apache-2.0 © 2026 elcoosp. See [LICENSE](LICENSE).
