@@ -77,18 +77,17 @@ Add `--run --kernel vmlinuz --cmd "<cmd>"` to launch each sibling in a VM and ru
 A cut is a coordinator-driven, epoch-based state machine: `IDLE → PREPARE → PAUSE → CAPTURE → COMMIT → RESUME`, with `ABORT → RESUME` on any failure or timeout. `PREPARE` flushes dirty chunks and checks space on every host; `PAUSE` stops frame delivery and pauses vCPUs; `CAPTURE` happens only after every VM is paused; `COMMIT` writes manifests through Raft so the cut is atomic; `RESUME` brings everything back. Pausing all VMs before capturing any (and resuming none until all are captured) is what makes it consistent: a frame received in a captured state was sent before its sender paused, and frames sent-but-undelivered are simply lost in a branch, which Ethernet permits and TCP repairs.
 
 ```mermaid
-stateDiagram-v2
-    [*] --> IDLE
-    IDLE --> PREPARE: submit cut
-    PREPARE --> PAUSE: all hosts ack
-    PAUSE --> CAPTURE: all hosts ack
-    CAPTURE --> COMMIT: manifests durably logged
+flowchart TD
+    IDLE -->|submit cut| PREPARE
+    PREPARE -->|all hosts ack| PAUSE
+    PAUSE -->|all hosts ack| CAPTURE
+    CAPTURE -->|manifests durably logged| COMMIT
     COMMIT --> RESUME
-    RESUME --> [*]
-    PREPARE --> ABORT: failure/timeout
-    PAUSE --> ABORT: failure/timeout
-    CAPTURE --> ABORT: failure/timeout
-    ABORT --> RESUME: resume all VMs
+    PREPARE -->|failure or timeout| ABORT
+    PAUSE -->|failure or timeout| ABORT
+    CAPTURE -->|failure or timeout| ABORT
+    ABORT -->|resume all VMs| RESUME
+    RESUME --> DONE([done])
 ```
 
 The system is a Go control plane (etcd raft + embedded KV, gRPC) with a host agent per KVM host, a Rust guest agent (`guest/guestd`, reached over vsock or a Unix socket) for exec/health/reseed/clock, a Firecracker VMM driver, a copy-on-write block server, a userfaultfd pager, and the userspace network switch. Storage is content-addressed and chunked; memory uses a file backend (`MAP_PRIVATE`) or a uffd pager for remote restores.
